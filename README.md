@@ -47,6 +47,26 @@ The installer may say config options aren't set; the defaults are fine, and [`/c
 
 Mods are an early-access Claude Code feature and their API can change between releases. If something breaks, see [Troubleshooting](#troubleshooting).
 
+## Inside Codex
+
+The pane is a Claude Code mod, and Codex has no place for one. What Codex does have is its footer, so there Flightdeck is three live lines, read about once a second: this session (state, model, context, limits, cost when Codex reports one), its turn (clock, commands, edits, failures, the call it is in and the last three), and the other Codex sessions on this machine.
+
+```
+FLIGHTDECK · ● working · GPT-6.2 Sol medium · ctx ▰▰▰▰▱▱▱▱ 52% · 7d 11% ↻6d10h
+turn 1:12 · 14 cmds · 1 failed · › npm test · ✓ npm run build
+runs 1/2 · ◐ menu-map 0:40 › git diff · ✓ review-f16 3:05
+```
+
+It needs Python 3 and a Codex with custom status lines (tested on 0.180). From a clone:
+
+```sh
+codex mcp add flightdeck -- python3 -u "$PWD/codex/flightdeck_footer.py"
+```
+
+Then start Codex, or reopen a conversation with `codex resume`, type `/statusline`, open **Choose a status line provider** and pick **Flightdeck**. To undo it, pick **Default status line** there and run `codex mcp remove flightdeck`.
+
+It reads Codex's session files and writes nothing. Codex shows at most three footer lines, and a line too long for the window is cut at its end.
+
 ## What you see
 
 https://github.com/user-attachments/assets/9ad0fcc3-c81c-427a-a743-f7b6c49f5885
@@ -177,6 +197,7 @@ In `/config`, or under `pluginConfigs[<id>].options` in your user `settings.json
 | [`hooks/register.tsx`](hooks/register.tsx) | the event hooks, state access, and one function per panel |
 | [`hooks/core.ts`](hooks/core.ts) | every reducer, formatter and layout rule as pure functions, so behaviour is testable directly |
 | [`hooks/codex.ts`](hooks/codex.ts) | Codex's session files: a pure reducer over their lines, and the watcher that follows them |
+| [`codex/flightdeck_footer.py`](codex/flightdeck_footer.py) | the footer inside Codex, an MCP server in one file; `python3 -m unittest discover codex` tests it |
 | [`hooks/rail.tsx`](hooks/rail.tsx), [`hooks/elapsed.tsx`](hooks/elapsed.tsx) | surface modules: animated connectors and live clocks that redraw only themselves, on the surface's own frame clock |
 | [`types/index.d.ts`](types/index.d.ts) | the state contract |
 | [`tests/`](tests) | 77 tests: pure behaviour, plus drawings mounted on every surface at 24–120 columns, with every width from 24 to 40 checked for anything that spills past its box |

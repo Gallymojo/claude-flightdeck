@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A **codex** panel: Codex sessions running on this machine, read from the session files Codex writes, with their context, output, commands, failures, current call and answer, and Codex's rate limit. It takes no room when there are none. If you set `panels` yourself, add `codex` to it. Leave it out and no file is read.
+- Flightdeck inside Codex: a three-line live footer for the Codex terminal (`codex/flightdeck_footer.py`), chosen with `/statusline`. See [Inside Codex](README.md#inside-codex).
 
 ## 0.6.2
 
