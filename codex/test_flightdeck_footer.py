@@ -149,17 +149,25 @@ class Column(Files):
     def busy(self):
         tokens = rec("event_msg", self.now, type="token_count", info={"last_token_usage": {"input_tokens": 50000}, "total_token_usage": {"output_tokens": 18000}, "model_context_window": 200000}, rate_limits={"primary": {"used_percent": 31, "window_minutes": 10080, "resets_at": self.now + 90000}})
         cmds = [item(self.now, type="CommandExecution", command=["bash", "-lc", f"npm run step-{n} -- --with-a-long-flag 日本語日本語日本語"], status="failed" if n % 5 == 0 else "completed") for n in range(30)]
-        self.write("a", *self.start("me", "/w"), rec("turn_context", self.now, model="M-1", effort="high"), item(self.now, type="UserMessage", content=[{"text": "Fix the loader " * 20}]), tokens, *cmds,
+        self.write("a", *self.start("me", "/w"), rec("turn_context", self.now, model="M-1", effort="high"), tokens, *cmds,
                    rec("response_item", self.now, type="function_call", call_id="c", name="shell", arguments='{"command":"npm test"}'))
         for n in range(8):
             self.write(f"o{n}", *self.start(f"o{n}", f"/x/other-run-with-a-long-name-{n}"), rec("event_msg", self.now, type="task_complete", last_agent_message="All good " * 30))
 
-    def test_shows_this_folders_session_then_others_then_the_log(self):
+    def test_draws_like_the_pane_without_a_log(self):
         self.busy()
-        out = self.plain(self.rows(height=60))
-        for want in ("FLIGHTDECK", "7d 31% ↻1d1h", "◐ working", "M-1 high", "25%", "18k out", "turn 1:00", "30 cmds", "6 failed", "› npm test", "other runs · 0 running", "All good", "\nlog\n", "step-29"):
+        out = self.plain(self.rows())
+        for want in ("FLIGHTDECK · M-1 WORKS", "M-1 · main", "● working", "effort ▮▮▮▯ high   1 req", "▱ 25%  50k/200k", "7d ▰▰▱▱▱ 31%  ↻1d1h", "■ 24 ok  ✗ 6 failed", "› npm test", "runs · 0 running · 8 total", "━", "+2 more", "◐ turn 1:00 · 30 cmds"):
             self.assertIn(want, out)
-        self.assertLess(out.index("other runs"), out.index("step-29"))
+        self.assertNotIn("step-29", out)
+        self.assertLess(out.index("runs ·"), out.index("◐ turn"))
+
+    def test_a_few_runs_are_cards_side_by_side(self):
+        self.write("a", *self.start("me", "/w"))
+        self.write("b", *self.start("b", "/x/one"))
+        self.write("c", *self.start("c", "/x/two"), rec("event_msg", self.now, type="task_complete", last_agent_message="Done"))
+        rows = self.plain(self.rows()).split("\n")
+        self.assertTrue(any("one" in r and "two" in r for r in rows))
 
     def test_fits_every_size(self):
         self.busy()
@@ -169,13 +177,24 @@ class Column(Files):
                 self.assertLessEqual(len(rows), height)
                 for r in rows:
                     # The right edge of a box is placed by column; what is before it must stop short.
-                    body, _, edge = r.partition(f"\x1b[{width}G")
+                    body, _, edge = r.rpartition(f"\x1b[{width}G") if f"\x1b[{width}G" in r else (r, "", "")
                     if edge:  # filled to the edge, so nothing drawn before shows through
                         self.assertEqual(col.cells(self.plain([body])), width - 1, self.plain([r]))
                     self.assertLessEqual(col.cells(self.plain([body])), width, self.plain([r]))
 
+    def test_this_folders_session_stays_when_idle(self):
+        self.watcher.keep = "/w"
+        self.write("a", *self.start("me", "/w"), rec("event_msg", self.now, type="task_complete"))
+        self.write("b", *self.start("b", "/x/other"), rec("event_msg", self.now, type="task_complete"))
+        self.rows()
+        self.now += fd.FORGET * 3
+        out = self.plain(self.rows())
+        self.assertIn("○ idle", out)
+        self.assertIn("last turn", out)
+        self.assertNotIn("other", out)
+
     def test_waits_when_there_is_nothing(self):
-        self.assertIn("Waiting for Codex", self.plain(self.rows()))
+        self.assertIn("waiting for a turn", self.plain(self.rows()))
 
 
 if __name__ == "__main__":

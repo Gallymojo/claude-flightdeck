@@ -74,7 +74,7 @@ Codex lets an add-on draw its footer and nothing else, so the full-height column
 ~/claude-flightdeck/codex/codex-deck resume      # it takes whatever codex takes
 ```
 
-It shows this folder's session (model, context, turn, task, the call it is in or its answer), the other Codex sessions on this machine, and a log of commands. Drag its edge to resize it, or set `FLIGHTDECK_COLUMNS` (44). It closes with Codex. Already in tmux, or splitting the terminal some other way? `python3 codex/flightdeck_column.py <project folder>` is the column alone.
+It is laid out like the Claude Code pane: this folder's session (model, effort, context, rate limit), a mark for each call, green or a red ✗ where it failed, with the one running now, the other Codex sessions on this machine as cards or swimlanes, and the turn. No log: Codex shows its own beside it. Drag its edge to resize it, or set `FLIGHTDECK_COLUMNS` (44). It closes with Codex. Already in tmux, or splitting the terminal some other way? `python3 codex/flightdeck_column.py <project folder>` is the column alone.
 
 ### What it reads
 

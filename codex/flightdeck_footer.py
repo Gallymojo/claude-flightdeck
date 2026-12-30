@@ -140,8 +140,9 @@ class Session:
         self.pending = {}
         self.recent = []
         # What the column shows beyond the footer.
-        self.log = []
-        self.model = self.effort = self.task = self.answer = ""
+        self.marks = []  # one per call: whether it failed
+        self.calls = self.bad = self.changed = self.requests = 0  # over the whole session
+        self.model = self.effort = self.answer = ""
         self.ctx = self.window = self.out = 0
         self.limit = None
 
@@ -187,6 +188,7 @@ class Session:
                 self.answer = clean(text_of(p.get("last_agent_message")), 400)
         elif sub == "token_count":
             info, w = obj(p.get("info")), obj(obj(p.get("rate_limits")).get("primary"))
+            self.requests += bool(info)
             self.ctx = number(obj(info.get("last_token_usage")).get("input_tokens")) or self.ctx
             self.out = number(obj(info.get("total_token_usage")).get("output_tokens")) or self.out
             self.window = number(info.get("model_context_window")) or self.window
@@ -195,23 +197,23 @@ class Session:
         elif sub == "item_completed":
             item = obj(p.get("item"))
             bad = item.get("status") not in (None, "completed")
-            if item.get("type") == "UserMessage":
-                parts = item.get("content") if isinstance(item.get("content"), list) else []
-                self.task = clean("\n".join(text_of(obj(c).get("text")) for c in parts), 240) or self.task
-            elif item.get("type") == "CommandExecution":
+            if item.get("type") == "CommandExecution":
                 self.commands += 1
                 self.failed += bad
-                self.note(command_text(item.get("command")), bad, at)
+                self.note(command_text(item.get("command")), bad)
             elif item.get("type") == "FileChange":
                 paths = list(obj(item.get("changes")))
                 self.edits += 0 if bad else len(paths)
-                self.note("edit " + ", ".join(re.split(r"[\\/]", f)[-1] for f in paths), bad, at)
+                self.changed += 0 if bad else len(paths)
+                self.note("edit " + ", ".join(re.split(r"[\\/]", f)[-1] for f in paths), bad)
             elif item.get("type") == "McpToolCall":
-                self.note(f"{text_of(item.get('server'))} {text_of(item.get('tool'))}", bad, at)
+                self.note(f"{text_of(item.get('server'))} {text_of(item.get('tool'))}", bad)
 
-    def note(self, text, bad, at):
+    def note(self, text, bad):
         self.recent = (self.recent + [(clean(text, 60), bad)])[-3:]
-        self.log = (self.log + [(at, clean(text, 160), bad)])[-60:]
+        self.marks = (self.marks + [bad])[-200:]
+        self.calls += 1
+        self.bad += bad
 
     def standing(self, written, now):
         """Its status now, or None when it no longer shows."""
@@ -245,8 +247,9 @@ class Followed:
 
 
 class Watcher:
-    def __init__(self, root):
-        self.root, self.files, self.swept = root, {}, float("-inf")
+    def __init__(self, root, keep=None):
+        # Sessions of the folder `keep` stay followed however long they are idle.
+        self.root, self.keep, self.files, self.swept = root, keep, {}, float("-inf")
 
     def poll(self, now):
         if now - self.swept >= SWEEP_EVERY:
@@ -261,7 +264,7 @@ class Watcher:
         for path, f in sorted(self.files.items(), key=lambda x: -x[1].written):
             try:
                 stat = os.stat(path)
-                if now - stat.st_mtime > FORGET:
+                if now - stat.st_mtime > FORGET and (self.keep is None or f.session.cwd != self.keep):
                     del self.files[path]
                     continue
                 if stat.st_size < f.offset:
