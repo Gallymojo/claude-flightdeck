@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Codex with Flightdeck in a column on its right. Takes whatever codex takes: codex-deck resume --last
+# FLIGHTDECK_COLUMNS sets the column's width (44).
+set -u
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+command -v tmux >/dev/null || { echo "codex-deck needs tmux. Install it, then try again." >&2; exit 1; }
+
+if [ -z "${TMUX:-}" ]; then
+  # A tmux server of its own: it has this shell's environment, and ends when Codex does.
+  # Mouse on: Codex keeps its scrolling, and the column's edge can be dragged.
+  tmux -L "flightdeck-$$" new-session -c "$PWD" "$here/codex-deck" "$@" \; set status off \; set mouse on
+  code=$?
+  rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/flightdeck-$$"
+  exit "$code"
+fi
+pane="$(tmux split-window -d -h -l "${FLIGHTDECK_COLUMNS:-44}" -t "$TMUX_PANE" -c "$PWD" -P -F '#{pane_id}' python3 "$here/flightdeck_column.py" "$PWD")"
+trap 'tmux kill-pane -t "$pane" 2>/dev/null' EXIT
+codex "$@"

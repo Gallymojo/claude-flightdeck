@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 
+import flightdeck_column as col
 import flightdeck_footer as fd
 
 
@@ -30,7 +32,7 @@ def nodes(tree):
     return 1 + sum(nodes(c) for c in tree.get("children", [])) if isinstance(tree, dict) else 1
 
 
-class Footer(unittest.TestCase):
+class Files(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
@@ -50,6 +52,8 @@ class Footer(unittest.TestCase):
         at = self.now - ago
         return [rec("session_meta", at, id=id, cwd=cwd, **meta), rec("event_msg", at, type="task_started")]
 
+
+class Footer(Files):
     def draw(self, thread="me", later=0):
         state = {
             "account": {"rate_limits": [{"primary_limit": {"used_percent": 10, "window_minutes": 10080, "resets_at": self.now + 90000}, "secondary_limit": None}]},
@@ -82,6 +86,13 @@ class Footer(unittest.TestCase):
         self.assertIn("1 cmd", leaves(self.draw()))
         self.write("a", *self.start("me", "/w"), mode="w")
         self.assertIn("0 cmds", leaves(self.draw()))
+
+    def test_counts_are_the_turns(self):
+        ran = item(self.now, type="CommandExecution", command=["bash", "-lc", "ls"], status="failed")
+        self.write("a", *self.start("me", "/w"), ran, ran, rec("event_msg", self.now, type="task_complete"), rec("event_msg", self.now, type="task_started"), ran)
+        out = leaves(self.draw())
+        self.assertIn("1 cmd", out)
+        self.assertIn("1 failed", out)
 
     def test_which_runs_show(self):
         done = rec("event_msg", self.now - 700, type="task_complete")
@@ -124,6 +135,47 @@ class Footer(unittest.TestCase):
         self.assertEqual(json.loads(replies[2]["result"]["contents"][0]["text"])["type"], "col")
         self.assertEqual(replies[3]["error"]["code"], -32601)
         self.assertEqual(r.stderr, "")
+
+
+
+class Column(Files):
+    """The column over the same files."""
+
+    def rows(self, width=43, height=40, project="/w"):
+        return col.draw(self.watcher.poll(self.now), project, self.now, width, height)
+
+    plain = staticmethod(lambda rows: re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", "\n".join(rows)))
+
+    def busy(self):
+        tokens = rec("event_msg", self.now, type="token_count", info={"last_token_usage": {"input_tokens": 50000}, "total_token_usage": {"output_tokens": 18000}, "model_context_window": 200000}, rate_limits={"primary": {"used_percent": 31, "window_minutes": 10080, "resets_at": self.now + 90000}})
+        cmds = [item(self.now, type="CommandExecution", command=["bash", "-lc", f"npm run step-{n} -- --with-a-long-flag 日本語日本語日本語"], status="failed" if n % 5 == 0 else "completed") for n in range(30)]
+        self.write("a", *self.start("me", "/w"), rec("turn_context", self.now, model="M-1", effort="high"), item(self.now, type="UserMessage", content=[{"text": "Fix the loader " * 20}]), tokens, *cmds,
+                   rec("response_item", self.now, type="function_call", call_id="c", name="shell", arguments='{"command":"npm test"}'))
+        for n in range(8):
+            self.write(f"o{n}", *self.start(f"o{n}", f"/x/other-run-with-a-long-name-{n}"), rec("event_msg", self.now, type="task_complete", last_agent_message="All good " * 30))
+
+    def test_shows_this_folders_session_then_others_then_the_log(self):
+        self.busy()
+        out = self.plain(self.rows(height=60))
+        for want in ("FLIGHTDECK", "7d 31% ↻1d1h", "◐ working", "M-1 high", "25%", "18k out", "turn 1:00", "30 cmds", "6 failed", "› npm test", "other runs · 0 running", "All good", "\nlog\n", "step-29"):
+            self.assertIn(want, out)
+        self.assertLess(out.index("other runs"), out.index("step-29"))
+
+    def test_fits_every_size(self):
+        self.busy()
+        for width in range(20, 90, 3):
+            for height in (8, 24, 60):
+                rows = self.rows(width, height)
+                self.assertLessEqual(len(rows), height)
+                for r in rows:
+                    # The right edge of a box is placed by column; what is before it must stop short.
+                    body, _, edge = r.partition(f"\x1b[{width}G")
+                    if edge:  # filled to the edge, so nothing drawn before shows through
+                        self.assertEqual(col.cells(self.plain([body])), width - 1, self.plain([r]))
+                    self.assertLessEqual(col.cells(self.plain([body])), width, self.plain([r]))
+
+    def test_waits_when_there_is_nothing(self):
+        self.assertIn("Waiting for Codex", self.plain(self.rows()))
 
 
 if __name__ == "__main__":

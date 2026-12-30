@@ -65,7 +65,20 @@ codex mcp add flightdeck -- python3 -u "$PWD/codex/flightdeck_footer.py"
 
 Then start Codex, or reopen a conversation with `codex resume`, type `/statusline`, open **Choose a status line provider** and pick **Flightdeck**. To undo it, pick **Default status line** there and run `codex mcp remove flightdeck`.
 
-It reads Codex's session files and writes nothing. Codex shows at most three footer lines, and a line too long for the window is cut at its end.
+### As a column on the right
+
+Codex lets an add-on draw its footer and nothing else, so the full-height column is a terminal pane of its own beside it, in [tmux](https://github.com/tmux/tmux):
+
+```sh
+~/claude-flightdeck/codex/codex-deck             # Codex, with the column on its right
+~/claude-flightdeck/codex/codex-deck resume      # it takes whatever codex takes
+```
+
+It shows this folder's session (model, context, turn, task, the call it is in or its answer), the other Codex sessions on this machine, and a log of commands. Drag its edge to resize it, or set `FLIGHTDECK_COLUMNS` (44). It closes with Codex. Already in tmux, or splitting the terminal some other way? `python3 codex/flightdeck_column.py <project folder>` is the column alone.
+
+### What it reads
+
+It reads Codex's session files and writes nothing. Codex shows at most three footer lines, and a footer line too long for the window is cut at its end.
 
 ## What you see
 
@@ -197,7 +210,7 @@ In `/config`, or under `pluginConfigs[<id>].options` in your user `settings.json
 | [`hooks/register.tsx`](hooks/register.tsx) | the event hooks, state access, and one function per panel |
 | [`hooks/core.ts`](hooks/core.ts) | every reducer, formatter and layout rule as pure functions, so behaviour is testable directly |
 | [`hooks/codex.ts`](hooks/codex.ts) | Codex's session files: a pure reducer over their lines, and the watcher that follows them |
-| [`codex/flightdeck_footer.py`](codex/flightdeck_footer.py) | the footer inside Codex, an MCP server in one file; `python3 -m unittest discover codex` tests it |
+| [`codex/flightdeck_footer.py`](codex/flightdeck_footer.py) | the footer inside Codex, an MCP server; [`flightdeck_column.py`](codex/flightdeck_column.py) and [`codex-deck`](codex/codex-deck) are the column beside it; `python3 -m unittest discover codex` tests it |
 | [`hooks/rail.tsx`](hooks/rail.tsx), [`hooks/elapsed.tsx`](hooks/elapsed.tsx) | surface modules: animated connectors and live clocks that redraw only themselves, on the surface's own frame clock |
 | [`types/index.d.ts`](types/index.d.ts) | the state contract |
 | [`tests/`](tests) | 77 tests: pure behaviour, plus drawings mounted on every surface at 24–120 columns, with every width from 24 to 40 checked for anything that spills past its box |
