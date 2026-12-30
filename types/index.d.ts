@@ -110,9 +110,42 @@ export type Receipt = {
   reason: string
 }
 
+export type CodexRun = {
+  id: string
+  /** The folder it works in, by its last name. */
+  name: string
+  cwd: string
+  model: string
+  effort: string
+  /** idle: no turn yet. stopped: interrupted. stalled: unfinished and silent for 5 minutes, so perhaps killed. */
+  status: 'idle' | 'running' | 'done' | 'stopped' | 'stalled'
+  /** Of its latest turn. */
+  startedAt: number
+  endedAt: number | null
+  /** The latest request's whole input. */
+  ctx: number
+  window: number
+  /** Output tokens over the whole session. */
+  out: number
+  commands: number
+  failed: number
+  edits: number
+  /** What it is doing now, or empty between calls. */
+  current: string
+  task: string
+  tools: ToolNote[]
+  answer: string
+}
+
+export type Codex = {
+  runs: CodexRun[]
+  /** The first rate-limit window of the newest reading, taken at `at`. */
+  limit: { label: string; pct: number; resetsAt: number | null; at: number } | null
+}
+
 export type Layout = 'auto' | 'compact' | 'wide' | 'mini'
 
-export type View = { expanded: string | null; gateOpen: Bucket | null; layout: Layout | null }
+export type View = { expanded: string | null; gateOpen: Bucket | null; layout: Layout | null; codexOpen: string | null }
 
 export type Roster = { architectTypes: string[] }
 
@@ -131,6 +164,7 @@ declare module 'claude-code' {
       receipt: Receipt | null
       view: View
       roster: Roster
+      codex: Codex
     }
   }
 }

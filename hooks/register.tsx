@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { AgentCard, Architect, Bucket, Check, Gate, Layout, LogLine, Loop, Main, Roster, Turn, Usage, View } from '../types'
+import type { AgentCard, Architect, Bucket, Check, Codex, CodexRun, Gate, Layout, LogLine, Loop, Main, Roster, Turn, Usage, View } from '../types'
 import {
   DEFAULT_ARCHITECT,
   addCard,
@@ -78,9 +78,12 @@ import {
   stepLoop,
 } from './core'
 import type { Config, Panel } from './core'
+import { DEFAULT_CODEX, isCodexActive, watchCodex } from './codex'
 
 const PANE = 'flightdeck'
 const TITLE = 'Flightdeck'
+/** How often Codex's session files are checked for more, while the pane is shown. */
+const CODEX_POLL_MS = 2000
 
 
 // ---------------------------------------------------------------- state
@@ -97,7 +100,9 @@ const turn = atom({ plugin: 'flightdeck', key: 'turn' } as const, DEFAULT_TURN)
 const receipt = atom({ plugin: 'flightdeck', key: 'receipt' } as const, null)
 const view = atom({ plugin: 'flightdeck', key: 'view' } as const, DEFAULT_VIEW)
 const roster = atom({ plugin: 'flightdeck', key: 'roster' } as const, DEFAULT_ROSTER)
+const codex = atom({ plugin: 'flightdeck', key: 'codex' } as const, DEFAULT_CODEX)
 
+type Timer = ReturnType<EngineInterface['clock']['every']>
 type ServerBlock = { type: string; id?: string; name?: string; tool_use_id?: string }
 
 // Every read goes through these, so a value saved under an older shape still reads.
@@ -137,6 +142,10 @@ async function getTurn($: EngineInterface): Promise<Turn> {
 async function getView($: EngineInterface): Promise<View> {
   return normalize(DEFAULT_VIEW, await read($, view))
 }
+async function getCodex($: EngineInterface): Promise<Codex> {
+  const x = normalize(DEFAULT_CODEX, await read($, codex))
+  return { ...x, runs: listOf(x.runs) }
+}
 async function getRoster($: EngineInterface): Promise<Roster> {
   const r = normalize(DEFAULT_ROSTER, await read($, roster))
   return { architectTypes: listOf(r.architectTypes) }
@@ -159,13 +168,15 @@ async function say($: EngineInterface, who: string, text: string, kind: LogLine[
 
 async function refreshStatus($: EngineInterface, cfg: Config) {
   if (!cfg.statusLine) return $.ui.status(undefined)
-  const [u, a, g, cards] = await Promise.all([getUsage($), getArchitect($), getGate($), getCards($)])
+  const [u, a, g, cards, cx] = await Promise.all([getUsage($), getArchitect($), getGate($), getCards($), getCodex($)])
+  const codexActive = cx.runs.filter(isCodexActive).length
   const running = cards.filter(c => c.status === 'running').length
   const s = gateSummary(g)
   const ctxFill = contextFill(u)
   const parts = [
     ctxFill.pct !== null ? `ctx ${Math.round(ctxFill.pct)}%` : null,
     cards.length > 0 ? `agents ${running}/${cards.length}` : null,
+    codexActive > 0 ? `codex ${codexActive}` : null,
     a.consults.length > 0 || a.ids.length > 0 ? `${cfg.architectLabel.toLowerCase()} ${isAdvising(a) ? 'advising' : a.consults.length}` : null,
     s.deny > 0 ? `denied ${s.deny}` : null,
   ]
@@ -207,6 +218,43 @@ async function noteAdvice($: EngineInterface, cfg: Config, advice: string) {
 
 async function isArchitectType($: EngineInterface, cfg: Config, type: string) {
   return cfg.architect.test(type) || (await getRoster($)).architectTypes.includes(type)
+}
+
+/** Where Codex keeps its session files; null when neither variable is set. */
+async function codexRoot($: EngineInterface): Promise<string | null> {
+  const own = await $.env.get('CODEX_HOME')
+  if (own) return `${own.replace(/[\\/]+$/, '')}/sessions`
+  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
+  return home ? `${home}/.codex/sessions` : null
+}
+
+/** Checks Codex's session files every CODEX_POLL_MS while the pane is shown; null when there is nowhere to look. */
+async function followCodex($: EngineInterface, cfg: Config, project: string, isShown: () => boolean): Promise<Timer | null> {
+  const root = await codexRoot($)
+  if (!root) return null
+  const watcher = watchCodex(root, {
+    list: path => $.fs.list(path),
+    read: (path, offset, length) => $.fs.read(path, { offset, length }),
+    afterNewline: async (path, offset, length) => {
+      const { base64 } = await $.fs.read(path, { as: 'bytes', offset, length })
+      return atob(base64).indexOf('\n') + 1 || -1
+    },
+  })
+  let isPolling = false
+  const poll = async () => {
+    if (isPolling || !isShown()) return
+    isPolling = true
+    try {
+      const seen = await watcher.poll(await $.clock.now(), project)
+      // Written only when something changed: each write redraws the pane.
+      if (!isShown() || JSON.stringify(seen) === JSON.stringify(await getCodex($))) return
+      await update($, codex, () => seen)
+      await refreshStatus($, cfg)
+    } finally {
+      isPolling = false
+    }
+  }
+  return $.clock.every(CODEX_POLL_MS, () => void poll().catch(() => undefined))
 }
 
 async function openPane($: EngineInterface, cfg: Config) {
@@ -255,6 +303,11 @@ export const register: Register = (on, options) => {
   // tool.check carries no loop id; the tool.call around it does, keyed by the call's id.
   const callLoop = new Map<string, string | null>()
 
+  // Codex's files are read only once the pane has been drawn and until it is closed, so a session that
+  // never shows it (headless, or the pane closed) reads nothing.
+  let isPaneShown = false
+  let codexTimer: Timer | null = null
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'flightdeck',
@@ -281,6 +334,8 @@ export const register: Register = (on, options) => {
       }))
     }
     if (cfg.openOnStart) void openPane($, cfg).catch(() => undefined)
+    codexTimer?.cancel()
+    codexTimer = cfg.panels.includes('codex') ? await followCodex($, cfg, e.cwd, () => isPaneShown).catch(() => null) : null
     await refreshStatus($, cfg)
     const done = await next(e)
     if (resumedWindow > 0) {
@@ -321,6 +376,17 @@ export const register: Register = (on, options) => {
     const opened = await openPane($, cfg)
     if (!opened.isPlaced) return { text: `Flightdeck is not shown yet: ${opened.reason}` }
     return { text: 'Flightdeck opened. Focus it with ctrl+x tab; 1-6 expand cards, f/s/o open the gate rows.' }
+  })
+
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    if (e.id === PANE) {
+      // What was last read would stand still while nothing is: gone until the pane is back.
+      isPaneShown = false
+      await update($, codex, () => DEFAULT_CODEX)
+      await refreshStatus($, cfg)
+    }
+    return closed
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
@@ -673,12 +739,13 @@ export const register: Register = (on, options) => {
   let monoRead: Promise<boolean> | null = null
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    isPaneShown = true
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
     const hasClient = 'Client' in els
     const hasRail = hasClient && !faulted.has(faultKey(e.surface, 'rail.tsx'))
     const hasClock = hasClient && !faulted.has(faultKey(e.surface, 'elapsed.tsx'))
-    const [m, u, a, g, cards, lp, lines, t, r, v, now, mono] = await Promise.all([
+    const [m, u, a, g, cards, lp, lines, t, r, v, now, mono, cx] = await Promise.all([
       getMain($),
       getUsage($),
       getArchitect($),
@@ -691,6 +758,7 @@ export const register: Register = (on, options) => {
       getView($),
       $.clock.now(),
       (monoRead ??= readMono($)),
+      getCodex($),
     ])
     // The body's own width, down to the narrowest dock Claude Code seats (24): a wider drawing is cut off at the frame.
     const W = Math.max(24, e.props.bodyColumns)
@@ -709,6 +777,7 @@ export const register: Register = (on, options) => {
       architect: !showArchitect,
       gate: g.recent.length === 0 && gateSummary(g).total === 0,
       agents: cards.length === 0,
+      codex: cx.runs.length === 0,
       loops: lp.length === 0,
       receipt: !m.isRunning && !r,
       log: false,
@@ -1124,6 +1193,121 @@ export const register: Register = (on, options) => {
         </Box>
       ) : null
 
+    // ---- codex: Codex sessions on this machine, from their own files
+    const codexRunning = cx.runs.filter(isCodexActive).length
+    const codexCounts = (isShort: boolean) => {
+      const rest = cx.runs.length - codexRunning
+      return isShort ? `${codexRunning}/${cx.runs.length}` : [codexRunning > 0 || rest === 0 ? `${codexRunning} running` : '', rest > 0 ? `${rest} ended` : ''].filter(Boolean).join(' · ')
+    }
+    const codexColor = (c: CodexRun) => (c.status === 'running' ? C.agent : c.status === 'done' ? C.gate : C.amber)
+    const codexGlyph = (c: CodexRun) => (c.status === 'running' ? '◐' : c.status === 'done' ? '✓' : c.status === 'stalled' ? '?' : '■')
+    // Two runs in one folder are told apart by the end of their ids.
+    const codexName = (c: CodexRun) => (cx.runs.some(o => o !== c && o.name === c.name) ? `${c.name} ${c.id.slice(-4)}` : c.name)
+    const codexDoing = (c: CodexRun) =>
+      c.status === 'running'
+        ? c.current || 'thinking'
+        : c.status === 'stalled'
+          ? `stalled? ${c.current || 'silent for 5 minutes'}`
+          : c.status === 'stopped'
+            ? 'interrupted'
+            : c.answer || 'done'
+    const codexCalls = (c: CodexRun) =>
+      [plural(c.commands, 'cmd'), c.failed > 0 ? `${c.failed} failed` : '', c.edits > 0 ? plural(c.edits, 'edit') : ''].filter(Boolean).join(' · ')
+    const openCodex = (id: string | null) => update($, view, x => ({ ...normalize(DEFAULT_VIEW, x), codexOpen: id }))
+
+    const codexPanel = (w: number) => {
+      const inner = w - 4
+      const shown = cx.runs.slice(0, 5)
+      const openAt = shown.findIndex(c => c.id === v.codexOpen)
+      const lim = cx.limit
+      const resetIn = lim ? fmtResetIn(lim.resetsAt, now) : ''
+      // A row is its glyph, the name, a clock of at most 5 cells and the figures that fit after them.
+      const nameW = Math.max(6, Math.min(22, inner - 8 - (inner >= 40 ? 18 : 0)))
+      const statsW = inner - nameW - 9
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={C.agent} borderDimColor={codexRunning === 0} paddingX={1} width={w}>
+          {line(
+            [
+              { spans: [{ text: 'codex', color: C.agent, bold: true }] },
+              { spans: [{ text: codexCounts(w < 40), dim: true }] },
+              lim ? { lead: 1, spans: [{ text: `${lim.label} ${Math.round(lim.pct)}%`, ...(lim.pct >= 80 ? { color: C.warn } : { dim: true }) }] } : null,
+              lim && resetIn ? { spans: [{ text: `↻${resetIn}`, color: C.faint }] } : null,
+            ],
+            inner,
+          )}
+          {shown.map(c => (
+            <Box key={`codex-row-${c.id}`} flexDirection="column" width={inner}>
+              <Box width={inner} columnGap={1} overflow="hidden">
+                <Text color={codexColor(c)}>{codexGlyph(c)}</Text>
+                <Box width={nameW} flexShrink={0}>
+                  <Button key={`codex-${c.id}`} plain label={shorten(codexName(c), nameW)} onPress={() => openCodex(v.codexOpen === c.id ? null : c.id)} />
+                </Box>
+                <Box flexShrink={0}>{clock(`codex-clock-${c.id}`, c.startedAt, c.status === 'running' ? null : (c.endedAt ?? now), C.dim)}</Box>
+                {statsW >= 7
+                  ? line(
+                      [
+                        c.window > 0 && c.ctx > 0 ? { spans: [{ text: `ctx ${Math.round((c.ctx * 100) / c.window)}%`, dim: true }] } : null,
+                        c.out > 0 ? { spans: [{ text: `${kTokens(c.out)} out`, dim: true }] } : null,
+                        c.model ? { spans: [{ text: `${prettyModel(c.model)}${c.effort ? ` ${c.effort}` : ''}`, color: C.dim }] } : null,
+                      ],
+                      statsW,
+                      2,
+                    )
+                  : null}
+              </Box>
+              {line(
+                [
+                  { spans: [{ text: shorten(codexDoing(c), Math.max(8, inner - 2)), color: c.status === 'running' ? C.text : C.dim }], fill: true },
+                  inner >= 40 ? { spans: [{ text: codexCalls(c), color: c.failed > 0 ? C.amber : C.faint }] } : null,
+                ],
+                inner,
+                2,
+              )}
+              {/* In a narrow pane the figures have no room beside the name: a line of their own, the commands first. */}
+              {inner < 40 && (c.commands > 0 || c.ctx > 0)
+                ? line(
+                    [
+                      { spans: [{ text: plural(c.commands, 'cmd'), color: C.dim }] },
+                      c.failed > 0 ? { spans: [{ text: `${c.failed} failed`, color: C.amber }] } : null,
+                      c.window > 0 && c.ctx > 0 ? { spans: [{ text: `ctx ${Math.round((c.ctx * 100) / c.window)}%`, dim: true }] } : null,
+                      c.out > 0 ? { spans: [{ text: `${kTokens(c.out)} out`, dim: true }] } : null,
+                      c.edits > 0 ? { spans: [{ text: plural(c.edits, 'edit'), dim: true }] } : null,
+                    ],
+                    inner,
+                    2,
+                  )
+                : null}
+            </Box>
+          ))}
+          {cx.runs.length > shown.length ? <Text color={C.faint}>{`+${cx.runs.length - shown.length} more`}</Text> : null}
+          <Button key="codex-next" plain hotkey="c" label={openAt < 0 ? 'details' : openAt + 1 < shown.length ? 'next' : 'close'} onPress={() => openCodex(shown[openAt + 1]?.id ?? null)} />
+          {codexDetail(cx.runs.find(c => c.id === v.codexOpen), inner)}
+        </Box>
+      )
+    }
+    const codexDetail = (c: CodexRun | undefined, w: number) =>
+      c ? (
+        <Box flexDirection="column" borderStyle="single" borderColor={C.agent} paddingX={1} width={w}>
+          <Text bold wrap="wrap">
+            {c.task || codexName(c)}
+          </Text>
+          <Text dimColor wrap="truncate">
+            {c.cwd}
+          </Text>
+          {c.tools.length === 0 ? <Text color={C.faint} wrap="truncate">no commands yet</Text> : null}
+          {c.tools.map(n => (
+            <Text color={n.isError ? C.warn : C.text} wrap="truncate">
+              {`${n.isError ? '✗' : '·'} ${n.text}`}
+            </Text>
+          ))}
+          {c.answer ? (
+            <Text dimColor wrap="wrap">
+              {`» ${shorten(c.answer, 240)}`}
+            </Text>
+          ) : null}
+        </Box>
+      ) : null
+
     // ---- other loops (workflow agents, forks): ids that match no card
     const loopsPanel = (w: number) => {
       if (lp.length === 0) return null
@@ -1181,7 +1365,7 @@ export const register: Register = (on, options) => {
 
     // ---- log: whatever rows the other panels leave, 4 to 8
     // The main box's speed line, the legend's gap and the gap above the log are a row each.
-    const used = 2 + legendGap + 5 + (m.speed ? 1 : 0) + 1 + (showArchitect ? 6 : 0) + 6 + (v.gateOpen ? 5 : 0) + (cards.length > cfg.maxCards ? 3 + Math.min(6, cards.length) : 8) + (expandedCard ? 8 : 0) + (lp.length ? 1 : 0) + 3
+    const used = 2 + legendGap + 5 + (m.speed ? 1 : 0) + 1 + (showArchitect ? 6 : 0) + 6 + (v.gateOpen ? 5 : 0) + (cards.length > cfg.maxCards ? 3 + Math.min(6, cards.length) : 8) + (expandedCard ? 8 : 0) + (lp.length ? 1 : 0) + (cx.runs.length ? 4 + (W < 44 ? 3 : 2) * Math.min(5, cx.runs.length) + (cx.runs.some(c => c.id === v.codexOpen) ? 8 : 0) : 0) + 3
     const bodyRows = e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 40
     const nLog = logRows(bodyRows, used)
     const shownLines = (viewed ? lines.filter(l => l.agentId === viewed) : lines).slice(-nLog)
@@ -1221,11 +1405,13 @@ export const register: Register = (on, options) => {
             ? gatePanel(w)
             : p === 'agents'
               ? agentsPanel(w)
-              : p === 'loops'
-                ? loopsPanel(w)
-                : p === 'receipt'
-                  ? receiptPanel(w)
-                  : logPanel(w)
+              : p === 'codex'
+                ? codexPanel(w)
+                : p === 'loops'
+                  ? loopsPanel(w)
+                  : p === 'receipt'
+                    ? receiptPanel(w)
+                    : logPanel(w)
 
     // Panels with the flow between them; the agents panel draws its own rails.
     const column = (ps: Panel[], w: number) => {
@@ -1239,7 +1425,7 @@ export const register: Register = (on, options) => {
           {ps.map((p, i) => {
             const prev = ps[i - 1]
             const link =
-              i === 0 || p === 'agents' || (prev === 'agents' && agentsEndsConnected) || p === 'log' || p === 'loops' || prev === 'loops'
+              i === 0 || p === 'agents' || (prev === 'agents' && agentsEndsConnected) || p === 'log' || p === 'loops' || prev === 'loops' || p === 'codex' || prev === 'codex'
                 ? null
                 : rail(`link-${p}`, p === 'architect' ? advising : m.isRunning, p === 'architect' ? C.arch : C.main, w)
             return (
@@ -1288,7 +1474,7 @@ export const register: Register = (on, options) => {
     // Inline above the prompt (the terminal's main screen), the pane is a summary of at most 8 rows.
     const isMini = layout === 'mini' || (layout === 'auto' && e.props.placement === 'inline')
     if (isMini) {
-      const live = [...cards.filter(c => c.status === 'running'), ...cards.filter(c => c.status !== 'running').reverse()].slice(0, 3)
+      const live = [...cards.filter(c => c.status === 'running'), ...cards.filter(c => c.status !== 'running').reverse()].slice(0, cx.runs.length > 0 && cfg.panels.includes('codex') ? 2 : 3)
       const counts = `${s.rule} allowed · ${s.cleared} ${decider}${s.ask > 0 ? ` · ${s.ask} pending` : ''} · ${s.deny} denied`
       const strip = g.recent.slice(-Math.max(4, marksIn(W - cfg.gateLabel.length - 2 - counts.length, isTerminal)))
       const mg = ctxFill.pct !== null ? gauge(ctxFill.pct, 6) : null
@@ -1342,6 +1528,9 @@ export const register: Register = (on, options) => {
           {cards.length > live.length ? (
             <Text color={C.faint} wrap="truncate">{`+${cards.length - live.length} more agents · /flightdeck layout compact for all`}</Text>
           ) : null}
+          {cx.runs.length > 0 && cfg.panels.includes('codex') ? (
+            <Text color={codexRunning > 0 ? C.agent : C.dim} wrap="truncate">{`codex ${codexCounts(false)}${codexRunning > 0 ? ` · ${cx.runs.filter(isCodexActive).map(codexName).join(', ')}` : ''}`}</Text>
+          ) : null}
           {lp.length > 0 ? <Text dimColor wrap="truncate">{`other loops ${lp.length} · ${lp.filter(l => isLoopActive(l, now)).length} active`}</Text> : null}
           {!m.isRunning && r ? (
             <Text dimColor wrap="truncate">
@@ -1366,7 +1555,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         <Box columnGap={2}>
           {column(panels.filter(p => p === 'main' || p === 'architect' || p === 'gate'), colW)}
-          {column(panels.filter(p => p === 'agents' || p === 'loops' || p === 'receipt'), colW)}
+          {column(panels.filter(p => p === 'agents' || p === 'codex' || p === 'loops' || p === 'receipt'), colW)}
         </Box>
         {panels.includes('log') ? logPanel(W) : null}
       </Box>

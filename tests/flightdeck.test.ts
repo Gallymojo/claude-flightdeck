@@ -55,6 +55,7 @@ import {
   stepSpeed,
 } from '../hooks/core'
 import type { Check } from '../types'
+import { call, disk, ev, item, meta, rec, tokens } from './disk'
 
 // ---------------------------------------------------------------- pure behaviour
 
@@ -212,7 +213,7 @@ test('consults open, close by id, and draw on a shared timeline', () => {
 
 test('config is read leniently: bad values fall back to defaults', () => {
   const d = parseConfig({})
-  expect([d.maxCards, d.paneColumns, d.layout, d.motion, d.moments, d.panels.length]).toEqual([3, 66, 'auto', true, true, 7])
+  expect([d.maxCards, d.paneColumns, d.layout, d.motion, d.moments, d.panels.length]).toEqual([3, 66, 'auto', true, true, 8])
   expect(d.architect.test('fable-advisor:fable-advisor')).toBe(true)
   const c = parseConfig({ architectPattern: '([', maxCards: 99, layout: 'diagonal', panels: 'log, gate ,nope,gate', motion: 'off' })
   expect(c.architect.test('advisor')).toBe(true) // invalid regex → default
@@ -1288,8 +1289,45 @@ const busySession = async ($: Parameters<TestBody>[0], on: On) => {
   return clock
 }
 
+/** Files the pane reads through `$.fs`, held in memory; the env that points at them. */
+const codexHost = (on: On) => {
+  const d = disk()
+  mock.env(on, { CODEX_HOME: '/c' })
+  on('fs.list', async (_$, e) => ({ value: (await d.io.list(e.path).catch(() => [])).map(x => ({ ...x, isLink: false })) }) as never)
+  on('fs.read', async (_$, e) => ({ value: await d.io.read(e.path, e.offset ?? 0, e.length ?? 4 << 20) }) as never)
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'flightdeck' } }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.close', () => ({ value: undefined }))
+  return d
+}
+const jsonl = (...lines: string[]) => lines.map(l => `${l}\n`).join('')
+
+/** Six Codex runs, long names and counts among them, in every state. */
+const busyCodex = async ($: Parameters<TestBody>[0], d: ReturnType<typeof disk>, clock: ReturnType<typeof engine>) => {
+  const now = clock.now()
+  const command = (text: string, status = 'completed') => item({ type: 'CommandExecution', command: ['bash', '-lc', text], status })
+  const many = Array.from({ length: 130 }, (_, i) => command('npm run test -- --coverage packages/configuration-loader', i % 9 ? 'completed' : 'failed'))
+  const start = (id: string, cwd: string, ago: number) => [meta(id, cwd), ev('task_started', {}, now - ago), rec('turn_context', { model: 'a-model-with-a-long-name', effort: 'high' }), item({ type: 'UserMessage', content: [{ text: 'Review the configuration loader and say what breaks' }] })]
+  const dir = '/c/sessions/1970/01/01'
+  d.append(`${dir}/a.jsonl`, jsonl(...start('aaaa-1111', '/w/review-the-configuration-loader', 3_500_000), ...many, tokens(150_000, 1_240_000, 88), call('c', 'x({cmd:"npm run a-very-long-script-name-with-no-break-anywhere-in-it"})')), now)
+  d.append(`${dir}/b.jsonl`, jsonl(...start('bbbb-2222', '/w/review-the-configuration-loader', 60_000)), now)
+  d.append(`${dir}/c.jsonl`, jsonl(...start('cccc-3333', '/w/c', 400_000)), now - 360_000)
+  d.append(`${dir}/d.jsonl`, jsonl(...start('dddd-4444', '/w/d', 60_000), ev('task_complete', { last_agent_message: 'Nothing breaks. '.repeat(30) }, now - 5000)), now)
+  d.append(`${dir}/e.jsonl`, jsonl(...start('eeee-5555', '/w/e', 60_000), ev('turn_aborted', {}, now - 5000)), now)
+  d.append(`${dir}/f.jsonl`, jsonl(...start('ffff-6666', '/w/f', 60_000), ev('task_complete', {}, now - 6000)), now)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await (await $.ui.mount({ ...pane(64), surface: 'terminal' })).unmount()
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+  expect(await ui.find({ text: /2 running · 4 ended/ })).toBeDefined()
+  await ui.unmount()
+}
+
 test('every panel fits the pane at every width from 24 columns, on every surface and placement, in lines a graphical surface keeps whole', { timeoutMs: 60_000 }, async ($, on) => {
-  await busySession($, on)
+  const d = codexHost(on)
+  const clock = await busySession($, on)
+  await busyCodex($, d, clock)
   const failures: string[] = []
   const check = async (label: string) => {
     for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
@@ -1312,6 +1350,7 @@ test('every panel fits the pane at every width from 24 columns, on every surface
   const opener = await $.ui.mount({ ...pane(64), surface: 'terminal' })
   await opener.press({ key: 'gate-shell' })
   await opener.press({ key: 'card-b1' })
+  await opener.press({ key: 'codex-next' })
   await opener.unmount()
   await $.turn.start({ text: 'and once more', turnId: 'B2' })
   await check('drill-down, expanded, running')
@@ -1503,4 +1542,62 @@ test('with motion off, the still connector keeps the face from 2.1.299', { plugi
   const { named, lines, hasMono } = await facesAt($, on, kit => (kit ? '2.1.299' : '2.1.295'))
   expect(lines.length).toBe(2 * 2 * 3)
   expect(named.length).toBe(hasMono ? lines.length : 0)
+})
+
+// ---------------------------------------------------------------- codex
+
+test('Codex runs show while the pane is up, open on a press, and are not read once it is closed', async ($, on) => {
+  const clock = mock.clock(on)
+  const said: (string | undefined)[] = []
+  on('ui.status', (_$, e) => {
+    said.push((e as { text?: string }).text)
+    return { value: undefined }
+  })
+  await clock.advance(7_200_000)
+  const d = codexHost(on)
+  const f = '/c/sessions/1970/01/01/rollout-a.jsonl'
+  const now = clock.now()
+  d.append(f, jsonl(meta('s1', '/work/menu-map'), ev('task_started', {}, now), item({ type: 'UserMessage', content: [{ text: 'Map the menu' }] }), call('c1', 'x({cmd:"npm test"})')), now)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(6000)
+  expect(d.reads.length).toBe(0) // never drawn: nothing read
+
+  const ui = await $.ui.mount({ ...pane(80), surface: 'terminal' })
+  expect(await ui.find({ text: /^codex$/ })).toBeUndefined()
+  await clock.advance(2000)
+  expect(await ui.find({ text: /1 running/ })).toBeDefined()
+  expect(await ui.find({ text: /npm test/ })).toBeDefined()
+  expect(said.some(t => t?.includes('codex 1'))).toBe(true)
+  await ui.press({ key: 'codex-s1' })
+  expect(await ui.find({ text: /Map the menu/ })).toBeDefined()
+
+  d.append(f, jsonl(item({ type: 'CommandExecution', command: ['bash', '-lc', 'npm test'], status: 'failed' }), tokens(50_000, 18_000), ev('task_complete', { last_agent_message: 'All mapped' }, now + 9000)), now + 9000)
+  await clock.advance(2000)
+  expect(await ui.find({ text: /1 ended/ })).toBeDefined()
+  expect(await ui.find({ text: /1 cmd · 1 failed/ })).toBeDefined()
+  expect(await ui.find({ text: /ctx 25%/ })).toBeDefined()
+  expect(await ui.find({ text: /7d 31%/ })).toBeDefined()
+  await ui.unmount()
+  // A narrow pane gives the figures a line of their own.
+  const narrow = await $.ui.mount({ ...pane(37), surface: 'terminal' })
+  for (const text of [/^1 cmd$/, /^1 failed$/, /^ctx 25%$/, /^18k out$/]) expect(await narrow.find({ text })).toBeDefined()
+  await narrow.unmount()
+
+  const before = d.reads.length
+  await $.command.run({ command: 'flightdeck', args: 'close' } as never)
+  d.append(f, jsonl(ev('task_started', {}, now + 11_000)), now + 11_000)
+  await clock.advance(10_000)
+  expect(d.reads.length).toBe(before)
+})
+
+test('with codex left out of the panels, its files are never read', { options: { panels: 'main,log' } }, async ($, on) => {
+  const clock = engine(on)
+  await clock.advance(3_600_000)
+  const d = codexHost(on)
+  d.append('/c/sessions/1970/01/01/rollout-a.jsonl', jsonl(meta('s1', '/w/a'), ev('task_started', {}, clock.now())), clock.now())
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...pane(80), surface: 'terminal' })
+  await clock.advance(6000)
+  expect(d.reads.length).toBe(0)
+  await ui.unmount()
 })

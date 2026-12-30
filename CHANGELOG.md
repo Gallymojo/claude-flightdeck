@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A **codex** panel: Codex sessions running on this machine, read from the session files Codex writes, with their context, output, commands, failures, current call and answer, and Codex's rate limit. It takes no room when there are none. If you set `panels` yourself, add `codex` to it. Leave it out and no file is read.
+
 ## 0.6.2
 
 - The panel below the agents, the turn receipt, keeps its connector when the agents draw as swimlanes or a card is expanded below them, rather than sitting flush against them. Stacked cards still lead into it with their own merge rail. ([#32](https://github.com/scasella/claude-flightdeck/pull/32), thanks @prabhuSub)
